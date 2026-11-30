@@ -40,10 +40,13 @@ local Event = require(...)
 
 > Creating a new ```EventObject```
 ```lua
-Event() -> Event
+Event<T...>() -> Event<T...>
 ```
 ```lua
 local newEvent = Event()
+
+-- fully typed: Fire, Connect and Wait are checked against the parameter types
+local damaged: Event.Event<number, string> = Event()
 ```
 
 <br><br>
@@ -51,7 +54,7 @@ local newEvent = Event()
 > Creating a new ```Connection``` for the specified ```Event```
 
 ```lua
-EventObject:Connect(Callback: (T...)) -> Connection
+EventObject:Connect(Callback: (T...) -> ()) -> Connection<T...>
 ```
 ```lua
 local newConnection = EventObject:Connect(function(a: number, b: number)
@@ -64,7 +67,7 @@ end)
 > Creating a new single-use ```Connection``` for the specified ```Event```
 
 ```lua
-EventObject:Once(Callback: (T...)) -> Connection
+EventObject:Once(Callback: (T...) -> ()) -> Connection<T...>
 ```
 ```lua
 local newConnection = EventObject:Once(function(a: number, b: number)
@@ -78,30 +81,32 @@ end)
 > An optional  ```timeout``` argument defines how long the code will yield until the Wait method is terminated and therefore fails.
 
 ```lua
-EventObject:Wait(timeout: number?) -> Connection
+EventObject:Wait(timeout: number?) -> T...
 ```
 ```lua
-local success = EventObject:Wait(2)
-print(success)
+local a, b = EventObject:Wait(2) -- returns the fired values, or nothing if the timeout elapsed
+print(a, b)
 ```
 
 <br><br>
 
-> Disconnects the ```Connection``` from Event
+> Disconnects the ```Connection``` from Event. ```Connection.Connected``` tells whether it is still connected.
 
 ```lua
-ConnectionObject:Disconnect()
+ConnectionObject:Disconnect() -> ()
 ```
 ```lua
 newConnection:Disconnect()
+print(newConnection.Connected) -- false
 ```
 
 <br><br>
 
-> Fires the event, triggering all ```Connection```s (Callbacks)
+> Fires the event, triggering all ```Connection```s (Callbacks) in the order they were connected.
+> Each callback runs in its own (reused) thread, so a callback may yield without blocking the others.
 
 ```lua
-EventObject:Fire(T...) -> nil
+EventObject:Fire(T...) -> ()
 ```
 ```lua
 EventObject:Fire("Hello World!", "\n Luau is great!")
@@ -109,10 +114,18 @@ EventObject:Fire("Hello World!", "\n Luau is great!")
 
 <br><br>
 
+> Disconnects all ```Connection```s; the ```Event``` remains usable
+
+```lua
+EventObject:DisconnectAll() -> ()
+```
+
+<br><br>
+
 > Destroys ```Event```, therefore also disconnects all ```Connection```s
 
 ```lua
-EventObject:Destroy() -> nil
+EventObject:Destroy() -> ()
 ```
 ```lua
 EventObject:Destroy()
@@ -127,14 +140,14 @@ EventObject:Destroy()
 local Event = require(...)
 
 local newEvent = Event()
-local newEventConnection = newEvent:Connect(function(...string)
+local newEventConnection = newEvent:Connect(function(...: string)
     print(...)
 end)
 
 newEvent:Fire("Hello", "World") -- // -> Hello World
 
-newEventConnection()
-newEvent:Fire("Hello", "World 2") -- // Doesn't print "Hell World 2", because the ConnectionObject "newEventConnection" was disconnected beforehand.
+newEventConnection:Disconnect()
+newEvent:Fire("Hello", "World 2") -- // Doesn't print "Hello World 2", because the ConnectionObject "newEventConnection" was disconnected beforehand.
 
 ```
 <br>

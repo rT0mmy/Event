@@ -1,131 +1,190 @@
 --!native
 --!strict
+--!optimize 2
 
 --[=[
-    A simple API for blazing fast scriptevents
+	A fast, fully typed scriptevent (signal) for Luau.
 
-    @examples - Can be found on the github repo, in examples section
-    https://github.com/rT0mmy/Event
+	https://github.com/rT0mmy/Event
 
-    @class Event<T...>
+	@class Event<T...>
 
-	@prop Connections {(T...) -> ()}
-	
-	@method :Connect (callback: (T...) -> ()) -> nil
-	@method :Once (callback: (T...) -> ()) -> nil
-	@method :Fire (T...) -> nil
-	@method :Wait (timeout: number) -> ...any
-	@method :Destroy () -> nil
+	@method :Connect (callback: (T...) -> ()) -> Connection
+	@method :Once (callback: (T...) -> ()) -> Connection
+	@method :Wait (timeout: number?) -> T...
+	@method :Fire (T...) -> ()
+	@method :DisconnectAll () -> ()
+	@method :Destroy () -> ()
+
+	Implementation notes:
+	- Connections live in a doubly linked list, so Connect and Disconnect are O(1)
+	  and Fire allocates nothing.
+	- Callbacks run on a reused coroutine, so a callback may yield without
+	  blocking Fire or the other callbacks, while costing almost nothing when it doesn't.
+	- Callbacks fire in the order they were connected. Connecting during a Fire
+	  does not run the new callback in that Fire; disconnecting during a Fire
+	  prevents a not-yet-run callback from running.
 ]=]
-
 
 type Callback<T...> = (T...) -> ()
 
 export type Connection<T...> = {
-	Disconnect: (self: Connection<T...>) -> nil,
-	Callback: Callback<T...>
+	Connected: boolean,
+
+	Disconnect: (self: Connection<T...>) -> (),
 }
 
 export type Event<T...> = {
-	Connections: {Connection<T...>},
-	
 	Connect: (self: Event<T...>, callback: Callback<T...>) -> Connection<T...>,
-	
 	Once: (self: Event<T...>, callback: Callback<T...>) -> Connection<T...>,
-	Wait: (self: Event<T...>, timeout: number?) -> ...any,
-	Fire: (self: Event<T...>, T...) -> ...any,
-	
-	Destroy: (self: Event<T...>) -> nil
+	Wait: (self: Event<T...>, timeout: number?) -> T...,
+	Fire: (self: Event<T...>, T...) -> (),
+
+	DisconnectAll: (self: Event<T...>) -> (),
+	Destroy: (self: Event<T...>) -> (),
 }
 
-local Event = {}
+type ConnectionImpl = {
+	Connected: boolean,
 
---[=[
-    Creates a new Event<T...>
-    
-    @return Event<T...>
-]=]
-function Event.new<T...>(): Event<T...>
-	return {
-		Connections = {},
-		
-		Connect = Event.Connect,
-		Destroy = Event.Destroy,
-		
-		Once = Event.Once,
-		Wait = Event.Wait,
-		Fire = Event.Fire,
-	}
+	_event: EventImpl,
+	_callback: (...any) -> (),
+	_once: boolean,
+	_thread: thread?, -- set for :Wait() connections; resumed directly instead of calling _callback
+	_timer: thread?, -- :Wait() timeout, cancelled when the event fires first
+	_id: number,
+	_prev: ConnectionImpl?,
+	_next: ConnectionImpl?,
+}
+
+type EventImpl = {
+	_head: ConnectionImpl?,
+	_tail: ConnectionImpl?,
+	_nextId: number,
+}
+
+-- Reusable runner thread: callbacks are resumed on it instead of a fresh coroutine.
+-- If a callback yields (or errors), the thread stays with it and a new one is made.
+local freeThread: thread? = nil
+
+local function acquireRunnerAndCall(callback: (...any) -> (), ...: any)
+	local acquired = freeThread
+	freeThread = nil
+	callback(...)
+	freeThread = acquired
 end
 
---[=[
-    Creates a new Connection for the Event<T...>
-
-    @param callback (T...) -> nil
-    @return Connection
-]=]
-function Event.Connect<T...>(self: Event<T...>, callback: Callback<T...>): Connection<T...>
-	local n = #self.Connections + 1
-	
-	local Connection: Connection<T...> = {
-		Disconnect = function()
-			table.remove(self.Connections, n)
-			return nil
-		end,
-		
-		Callback = callback
-	}
-	
-	table.insert(self.Connections, Connection)
-	
-	return Connection
+local function runner(...: any)
+	acquireRunnerAndCall(...)
+	while true do
+		acquireRunnerAndCall(coroutine.yield())
+	end
 end
 
---[=[
-    Creates a new single-use Connection for the specified Event<T...>
+local function noop() end
 
-    @param callback (T...) -> nil
-    @return Connection
-]=]
-function Event.Once<T...>(self: Event<T...>, callback: Callback<T...>): Connection<T...>
-	local Connection
+local ConnectionClass = {}
+ConnectionClass.__index = ConnectionClass
 
-	Connection = self:Connect(function(...)
-		callback(...)
+local EventClass = {}
+EventClass.__index = EventClass
 
-		if Connection then
-			Connection:Disconnect()
-		end
-	end)
+local function disconnect(connection: ConnectionImpl)
+	if not connection.Connected then
+		return
+	end
+	connection.Connected = false
 
-	return Connection
-end
+	local event = connection._event
+	local prev, nextNode = connection._prev, connection._next
 
---[=[
-   Creates a new asynchronous Connection for the specified Event, 
-   thus yielding the runtime code until the event is triggered. 
-   An optional timeout argument defines how long the code will yield (in seconds) 
-   until the Wait method is terminated and therefore fails.
-
-    @param timeout number
-    @return ... any
-]=]
-function Event.Wait<T...>(self: Event<T...>, timeout: number?): ...any
-	local yield = coroutine.running()
-
-	local function resumeCoroutine(...)
-		task.spawn(yield, ...)
+	if prev then
+		prev._next = nextNode
+	else
+		event._head = nextNode
 	end
 
-	local Connection = self:Once(resumeCoroutine)
+	if nextNode then
+		nextNode._prev = prev
+	else
+		event._tail = prev
+	end
+
+	-- connection._next is left intact on purpose: a Fire currently standing on
+	-- this node must still be able to step forward to the rest of the list.
+end
+
+local function connect(self: EventImpl, callback: (...any) -> (), once: boolean): ConnectionImpl
+	local id = self._nextId
+	self._nextId = id + 1
+
+	local tail = self._tail
+	local connection: ConnectionImpl = setmetatable({
+		Connected = true,
+
+		_event = self,
+		_callback = callback,
+		_once = once,
+		_thread = nil,
+		_timer = nil,
+		_id = id,
+		_prev = tail,
+		_next = nil,
+	}, ConnectionClass) :: any
+
+	if tail then
+		tail._next = connection
+	else
+		self._head = connection
+	end
+	self._tail = connection
+
+	return connection
+end
+
+--[=[
+	Disconnects the Connection from its Event. Safe to call more than once.
+]=]
+function ConnectionClass.Disconnect(self: ConnectionImpl)
+	disconnect(self)
+end
+
+--[=[
+	Creates a new Connection for the Event.
+
+	@param callback (T...) -> ()
+	@return Connection<T...>
+]=]
+function EventClass.Connect(self: EventImpl, callback: (...any) -> ()): ConnectionImpl
+	return connect(self, callback, false)
+end
+
+--[=[
+	Creates a new single-use Connection; it disconnects itself right before its callback runs.
+
+	@param callback (T...) -> ()
+	@return Connection<T...>
+]=]
+function EventClass.Once(self: EventImpl, callback: (...any) -> ()): ConnectionImpl
+	return connect(self, callback, true)
+end
+
+--[=[
+	Yields the current thread until the Event fires and returns the fired values.
+	If `timeout` (seconds) elapses first, the wait is cancelled and nothing is returned.
+
+	@param timeout number?
+	@return T...
+]=]
+function EventClass.Wait(self: EventImpl, timeout: number?): ...any
+	local thread = coroutine.running()
+	local connection = connect(self, noop, true)
+	connection._thread = thread
 
 	if timeout then
-		task.delay(timeout, function()
-			resumeCoroutine()
-
-			if Connection then
-				Connection:Disconnect()
-			end
+		connection._timer = task.delay(timeout, function()
+			disconnect(connection)
+			task.spawn(thread)
 		end)
 	end
 
@@ -133,28 +192,80 @@ function Event.Wait<T...>(self: Event<T...>, timeout: number?): ...any
 end
 
 --[=[
-    Fires the event, triggering all Connections (callbacks)
+	Fires the Event, running every Connection's callback with the given arguments.
 
-    @param (...) T...
-    @return nil
+	@param ... T...
 ]=]
-function Event.Fire<T...>(self: Event<T...>, ...:T...): ...any
-	for _, connection in self.Connections do
-		connection.Callback(...)
+function EventClass.Fire(self: EventImpl, ...: any)
+	-- Connections created during this Fire get ids >= limit and are not run.
+	local limit = self._nextId
+	local node = self._head
+
+	while node do
+		if node._id >= limit then
+			break
+		end
+
+		if node.Connected then
+			local waiting = node._thread
+
+			if waiting then
+				disconnect(node)
+
+				local timer = node._timer
+				if timer then
+					task.cancel(timer)
+				end
+
+				task.spawn(waiting, ...)
+			else
+				if node._once then
+					disconnect(node)
+				end
+
+				if not freeThread then
+					freeThread = coroutine.create(runner)
+				end
+				task.spawn(freeThread :: thread, node._callback, ...)
+			end
+		end
+
+		node = node._next
 	end
 end
 
 --[=[
-   Destroys Event, therefore clears all Connections
-
-    @return nil
+	Disconnects every Connection. The Event stays usable afterwards.
 ]=]
-function Event.Destroy<T...>(self: Event<T...>)
-	for _, connection in self.Connections do
-		connection:Disconnect()
+function EventClass.DisconnectAll(self: EventImpl)
+	local node = self._head
+	while node do
+		node.Connected = false
+		node = node._next
 	end
-	
-	return nil
+
+	self._head = nil
+	self._tail = nil
 end
 
-return Event.new
+--[=[
+	Destroys the Event, disconnecting every Connection.
+]=]
+function EventClass.Destroy(self: EventImpl)
+	EventClass.DisconnectAll(self)
+end
+
+--[=[
+	Creates a new Event<T...>.
+
+	@return Event<T...>
+]=]
+local function new<T...>(): Event<T...>
+	return setmetatable({
+		_head = nil,
+		_tail = nil,
+		_nextId = 0,
+	}, EventClass) :: any
+end
+
+return new
